@@ -9,7 +9,7 @@ import {
   useCurrentFrame,
   useVideoConfig,
 } from "remotion";
-import { loadFont } from "@remotion/google-fonts/SpaceGrotesk";
+import { loadSpaceGrotesk } from "./lib/localFonts";
 import { TextCard } from "./components/TextCard";
 import { StatCard } from "./components/StatCard";
 import { CalloutBox } from "./components/CalloutBox";
@@ -19,7 +19,7 @@ import { LineChart } from "./components/charts/LineChart";
 import { PieChart } from "./components/charts/PieChart";
 import { KPIGrid } from "./components/charts/KPIGrid";
 import { ProgressBar } from "./components/ProgressBar";
-import { CaptionOverlay, WordCaption } from "./components/CaptionOverlay";
+import { CaptionOverlay, CaptionProps, WordCaption } from "./components/CaptionOverlay";
 import { SectionTitle } from "./components/SectionTitle";
 import { StatReveal } from "./components/StatReveal";
 import { HeroTitle } from "./components/HeroTitle";
@@ -35,10 +35,10 @@ import type { ParticleType } from "./components/ParticleOverlay";
 import { resolveTheme, type ThemeConfig, DEFAULT_THEME } from "./Root";
 
 // Load Space Grotesk font for cinematic typography
-const { fontFamily } = loadFont("normal", {
-  weights: ["400", "700"],
-  subsets: ["latin"],
-});
+const { fontFamily } = loadSpaceGrotesk(["400", "700"]);
+// Theme fonts resolve by name; the stack keeps a sans fallback when one is not installed.
+const headingStack = (theme: ThemeConfig) =>
+  `${theme.headingFont || fontFamily}, Inter, system-ui, sans-serif`;
 
 // ---------------------------------------------------------------------------
 // Animated Background — Gradient Mesh + Floating Orbs
@@ -233,7 +233,7 @@ interface Cut {
   heroSubtitle?: string;
   // Styling overrides
   backgroundColor?: string;
-  cardBackgroundColor?: string; // Inner card surface (comparison); defaults to theme.surfaceColor
+  cardBackgroundColor?: string; // Inner card surface (comparison, kpi_grid); defaults to theme.surfaceColor
   backgroundImage?: string; // AI-generated or stock image rendered behind the component
   backgroundVideo?: string; // Video clip rendered behind the component (takes priority over backgroundImage)
   backgroundVideoStart?: number; // Seek position in seconds for background video (default 0)
@@ -241,6 +241,7 @@ interface Cut {
   color?: string;
   accentColor?: string;
   fontSize?: number;
+  titleFontSize?: number;
   // Animation & transitions
   animation?: string;
   transition_in?: string;
@@ -307,6 +308,13 @@ export interface ExplainerProps {
   cuts: Cut[];
   overlays?: Overlay[];
   captions?: WordCaption[];
+  // Optional caption layout overrides (e.g. bigger, fewer words, raised for 9:16 shorts)
+  captionStyle?: {
+    wordsPerPage?: number;
+    fontSize?: number;
+    bottomOffset?: number;
+  };
+  captionProps?: CaptionProps; // extra CaptionOverlay props, applied last
   audio?: AudioConfig;
 }
 
@@ -555,7 +563,26 @@ const BackgroundVideoLayer: React.FC<{
   );
 };
 
-const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme }) => {
+// Chart scenes draw axis labels, legends and bar names down to the bottom
+// edge, exactly where burned captions sit. With captions on, they are laid
+// out in the frame minus this band (the SVG viewBox scales down to fit).
+// KPIGrid is not SVG: it receives the band as `bottomInset` and reflows its cards.
+const CHART_TYPES = new Set(["bar_chart", "line_chart", "pie_chart"]);
+
+const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig; captionSafeBottom?: number }> = ({
+  cut,
+  theme,
+  captionSafeBottom = 0,
+}) => {
+  const { width, height } = useVideoConfig();
+  const captionSafe = (element: React.ReactElement) =>
+    captionSafeBottom > 0 && CHART_TYPES.has(cut.type ?? "") ? (
+      <AbsoluteFill style={{ background: bgColor }}>
+        <AbsoluteFill style={{ height: `calc(100% - ${captionSafeBottom}px)` }}>{element}</AbsoluteFill>
+      </AbsoluteFill>
+    ) : (
+      element
+    );
   // Wrap component with background video or image if specified
   const maybeWrapWithBg = (element: React.ReactElement) => {
     if (cut.backgroundVideo) {
@@ -589,16 +616,18 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
   const bgColor = (rawBg === theme.backgroundColor || rawBg === "#0F172A" || rawBg === "#0f172a") ? "transparent" : rawBg;
   const textColor = cut.color || theme.textColor;
   const accent = cut.accentColor || theme.accentColor;
+  const headingFont = headingStack(theme);
 
   // Explicit component types — use theme-derived defaults for colors
   if (cut.type === "text_card" && cut.text) {
     return maybeWrapWithBg(
-      <TextCard text={cut.text} fontSize={cut.fontSize} color={textColor} backgroundColor={bgColor} />
+      <TextCard text={cut.text} fontSize={cut.fontSize} color={textColor} backgroundColor={bgColor} fontFamily={headingFont} />
     );
   }
   if (cut.type === "stat_card" && cut.stat) {
     return maybeWrapWithBg(
-      <StatCard stat={cut.stat} subtitle={cut.subtitle} accentColor={accent} backgroundColor={bgColor} />
+      <StatCard stat={cut.stat} subtitle={cut.subtitle} accentColor={accent} backgroundColor={bgColor}
+        color={textColor} statFontFamily={headingFont} />
     );
   }
   if (cut.type === "callout" && cut.text) {
@@ -607,6 +636,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         text={cut.text} type={cut.callout_type} title={cut.title}
         borderColor={accent} backgroundColor={cut.backgroundColor || theme.surfaceColor}
         textColor={textColor} containerBackgroundColor={bgColor}
+        fontSize={cut.fontSize} titleFontSize={cut.titleFontSize}
       />
     );
   }
@@ -629,6 +659,7 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         textColor={textColor}
         subtitleColor={theme.mutedTextColor}
         scrimBackground={heroScrim(theme)}
+        fontFamily={headingFont}
       />
     );
   }
@@ -657,35 +688,35 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
 
   // --- Chart types — use theme.chartColors as default palette ---
   if (cut.type === "bar_chart" && cut.chartData) {
-    return maybeWrapWithBg(
+    return maybeWrapWithBg(captionSafe(
       <BarChart
         data={cut.chartData} title={cut.title} colors={cut.chartColors || theme.chartColors}
         animationStyle={(cut.chartAnimation as any) || "grow-up"}
         showGrid={cut.showGrid} showValues={cut.showValues} backgroundColor={bgColor}
         textColor={textColor}
-      />
+      />)
     );
   }
   if (cut.type === "line_chart" && cut.chartSeries) {
-    return maybeWrapWithBg(
+    return maybeWrapWithBg(captionSafe(
       <LineChart
         series={cut.chartSeries} title={cut.title} colors={cut.chartColors || theme.chartColors}
         animationStyle={(cut.chartAnimation as any) || "draw"}
         showGrid={cut.showGrid} showMarkers={cut.showMarkers} showLegend={cut.showLegend}
         xLabel={cut.xLabel} yLabel={cut.yLabel} backgroundColor={bgColor}
         textColor={textColor}
-      />
+      />)
     );
   }
   if (cut.type === "pie_chart" && cut.chartData) {
-    return maybeWrapWithBg(
+    return maybeWrapWithBg(captionSafe(
       <PieChart
         data={cut.chartData} title={cut.title} colors={cut.chartColors || theme.chartColors}
         animationStyle={(cut.chartAnimation as any) || "expand"}
         donut={cut.donut} centerLabel={cut.centerLabel} centerValue={cut.centerValue}
         showLegend={cut.showLegend} backgroundColor={bgColor}
         textColor={textColor}
-      />
+      />)
     );
   }
   if (cut.type === "kpi_grid" && cut.chartData) {
@@ -694,7 +725,11 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
         metrics={cut.chartData} title={cut.title} columns={cut.columns}
         colors={cut.chartColors || theme.chartColors} animationStyle={(cut.chartAnimation as any) || "count-up"}
         backgroundColor={bgColor}
+        cardBackgroundColor={cut.cardBackgroundColor || theme.surfaceColor}
         textColor={textColor}
+        bottomInset={captionSafeBottom}
+        frameWidth={width}
+        frameHeight={height}
       />
     );
   }
@@ -711,6 +746,9 @@ const SceneRenderer: React.FC<{ cut: Cut; theme: ThemeConfig }> = ({ cut, theme 
           <div style={{
             position: "absolute", top: 120, fontSize: 48, fontWeight: 700,
             color: textColor, textAlign: "center", width: "100%",
+            // ProgressBar renders an opaque full-frame AbsoluteFill after this
+            // node, so the title needs to be lifted above it to stay visible.
+            zIndex: 1,
           }}>
             {cut.title}
           </div>
@@ -813,6 +851,7 @@ const OverlayRenderer: React.FC<{ overlay: Overlay; theme: ThemeConfig }> = ({
         textColor={theme.textColor}
         subtitleColor={theme.mutedTextColor}
         scrimBackground={heroScrim(theme)}
+        fontFamily={headingStack(theme)}
       />
     );
   }
@@ -836,13 +875,14 @@ const OverlayRenderer: React.FC<{ overlay: Overlay; theme: ThemeConfig }> = ({
 
 export const Explainer: React.FC<ExplainerProps> = (props) => {
   const { cuts, overlays, captions, audio } = props;
-  const { fps, durationInFrames } = useVideoConfig();
+  const { fps, durationInFrames, height } = useVideoConfig();
+  const captionSafeBottom = captions && captions.length > 0 ? Math.round(height * 0.15) : 0;
 
   // Resolve theme from props — playbook name, theme name, or custom themeConfig
   const theme = resolveTheme(props as Record<string, unknown>);
 
   return (
-    <AbsoluteFill style={{ background: theme.backgroundColor, fontFamily: theme.headingFont || fontFamily }}>
+    <AbsoluteFill style={{ background: theme.backgroundColor, fontFamily: headingStack(theme) }}>
       {/* Layer 0: Animated gradient background — driven by theme */}
       <AnimatedBackground theme={theme} />
 
@@ -853,7 +893,7 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
 
         return (
           <Sequence key={cut.id} from={from} durationInFrames={duration}>
-            <SceneRenderer cut={cut} theme={theme} />
+            <SceneRenderer cut={cut} theme={theme} captionSafeBottom={captionSafeBottom} />
           </Sequence>
         );
       })}
@@ -876,11 +916,13 @@ export const Explainer: React.FC<ExplainerProps> = (props) => {
       {captions && captions.length > 0 && (
         <CaptionOverlay
           words={captions}
-          wordsPerPage={6}
-          fontSize={42}
+          wordsPerPage={props.captionStyle?.wordsPerPage ?? 6}
+          fontSize={props.captionStyle?.fontSize ?? 42}
+          bottomOffset={props.captionStyle?.bottomOffset ?? 80}
           color={theme.textColor}
           highlightColor={theme.captionHighlightColor}
           backgroundColor={theme.captionBackgroundColor}
+          {...props.captionProps}
         />
       )}
 

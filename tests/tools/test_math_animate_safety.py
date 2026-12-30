@@ -188,3 +188,78 @@ def test_allow_unsafe_code_bypasses_scan(monkeypatch):
     result = MathAnimate().execute({"scene_code": dangerous, "allow_unsafe_code": True})
     assert result.success is False
     assert "safety scan" not in (result.error or "")
+
+
+# --- Re-export bypasses (#864 / #865): imports are an allowlist and module
+# internals are unreachable, without the scan importing anything itself. ---
+_HDR = "from manim import *\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # alias through a function return / class attribute / container
+        "import random\ndef g():\n    return random\ng()._os.getcwd()\n",
+        "import random\nclass S(Scene):\n    m = random\n    def construct(self):\n        self.m._os.getcwd()\n",
+        "import random\nmods = [random]\nmods[0]._os.getcwd()\n",
+        "import random\nimport zipfile\n",
+        "from random import _os\n",
+        "import random as r\nr._os.system('id')\n",
+        # reflection helpers that take attribute names as strings
+        "import operator, random\noperator.attrgetter('_os')(random).getcwd()\n",
+        "import inspect, random\ndict(inspect.getmembers(random))['_os'].getcwd()\n",
+        # the module that implements os, and relative imports
+        "import posix\nposix.getcwd()\n",
+        "from . import helpers\n",
+        # public re-exports and file/native access through allowed modules
+        "import typing\ntyping.sys.modules\n",
+        "import numpy as np\nnp.ctypeslib.ctypes.CDLL(None)\n",
+        "import numpy as np\nnp.loadtxt('/etc/hosts', dtype=str)\n",
+        "from numpy import load\n",
+        "from scipy.io import loadmat\n",
+        "import typing\ndef f(x: 'int'):\n    pass\ntyping.get_type_hints(f)\n",
+        # a module leaked through `from manim import *`
+        "os.getcwd()\n",
+        # str.format walks attributes named inside the template
+        "import random\nText('{0._os.environ}'.format(random))\n",
+        "import random\nt = '{0._os}'\nText(t.format(random))\n",
+        # modules whose import has side effects must not even be named
+        "from unittest.__main__ import x\n",
+        "from this import s\n",
+    ],
+)
+def test_blocks_reexport_and_reflection_bypasses(body):
+    assert MathAnimate._scan_scene_code(_HDR + body), body
+
+
+def test_scan_does_not_import_named_modules(monkeypatch):
+    # The scan must stay static: naming a module in scene_code never imports it.
+    import builtins
+    real_import = builtins.__import__
+    seen = []
+
+    def spy(name, *a, **k):
+        seen.append(name)
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    MathAnimate._scan_scene_code(_HDR + "from unittest.__main__ import x\nimport antigravity\n")
+    assert "unittest.__main__" not in seen and "antigravity" not in seen
+
+
+def test_typical_scene_with_helpers_still_passes():
+    code = (
+        _HDR
+        + "import numpy as np\nimport math, random, itertools\nfrom typing import List\n"
+        "from scipy.special import comb\n"
+        "class Demo(Scene):\n"
+        "    def _axes(self) -> Axes:\n"
+        "        return Axes(x_range=[0, 2 * math.pi], y_range=[-1, 1])\n"
+        "    def construct(self):\n"
+        "        ax = self._axes()\n"
+        "        pts: List[float] = [random.random() for _ in range(5)]\n"
+        "        label = Text('{} points, C={}'.format(len(pts), comb(5, 2)))\n"
+        "        self.play(Create(ax), Write(label), Create(ax.plot(np.sin)))\n"
+        "        self.wait(0.5)\n"
+    )
+    assert MathAnimate._scan_scene_code(code) == []

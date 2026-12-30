@@ -1,4 +1,5 @@
-export type CinematicTone = "cold" | "steel" | "void" | "neutral";
+import type { CaptionProps } from "../components/CaptionOverlay";
+export type CinematicTone = "cold" | "steel" | "void" | "neutral" | "none";
 
 export interface CinematicBaseScene {
   id: string;
@@ -64,4 +65,5 @@ export interface CinematicRendererProps {
   soundtrack?: CinematicSoundtrack;
   music?: CinematicSoundtrack;
   captions?: CinematicCaptionConfig;
+  captionProps?: CaptionProps; // extra CaptionOverlay props
 }

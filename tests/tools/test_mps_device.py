@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sys
 from unittest.mock import MagicMock
+import types
 
 import pytest
 
@@ -165,6 +166,180 @@ def test_load_diffusers_pipeline_cpu_uses_float32(monkeypatch):
     fake_cls.from_pretrained.assert_called_once_with(
         "Lightricks/LTX-Video", torch_dtype="float32"
     )
+
+
+class _StoredTensor:
+    def __init__(self, dtype):
+        self.dtype = dtype
+
+    def to(self, *, dtype):
+        return _StoredTensor(dtype)
+
+
+class _StoredParam:
+    def __init__(self, dtype):
+        self.data = _StoredTensor(dtype)
+
+    @property
+    def dtype(self):
+        return self.data.dtype
+
+
+class _NnModule:
+    """Stand-in for torch.nn.Module in mocked tests."""
+
+
+class _Float64Module(_NnModule):
+    def __init__(self, float64, float32, float16):
+        self._parameters = {
+            "weight": _StoredParam(float64),
+            "norm": _StoredParam(float16),
+        }
+        self._buffers = {
+            "pos_embedding": _StoredTensor(float64),
+            "scale": _StoredTensor(float32),
+            "freqs": _StoredTensor(float64),
+        }
+        self._non_persistent_buffers_set = {"freqs"}
+
+    def named_parameters(self, recurse=False):
+        return list(self._parameters.items())
+
+    def named_buffers(self, recurse=False):
+        return list(self._buffers.items())
+
+    def modules(self):
+        yield self
+
+    def register_buffer(self, name, tensor, persistent=True):
+        self._buffers[name] = tensor
+        if persistent:
+            self._non_persistent_buffers_set.discard(name)
+        else:
+            self._non_persistent_buffers_set.add(name)
+
+
+class _MpsRejectsFloat64Pipeline:
+    def __init__(self, child, float64):
+        self.transformer = child
+        self._float64 = float64
+        self.placed_on = None
+        self.enable_model_cpu_offload = MagicMock()
+        self.enable_attention_slicing = MagicMock()
+
+    @property
+    def components(self):
+        return {"transformer": self.transformer}
+
+    def to(self, device):
+        if device == "mps":
+            for component in self.components.values():
+                for module in component.modules():
+                    for _name, param in module.named_parameters(recurse=False):
+                        if param.dtype == self._float64:
+                            raise TypeError("Cannot convert a MPS Tensor to float64")
+                    for _name, buf in module.named_buffers(recurse=False):
+                        if buf.dtype == self._float64:
+                            raise TypeError("Cannot convert a MPS Tensor to float64")
+        self.placed_on = device
+        return self
+
+
+def _load_float64_pipeline(monkeypatch, *, cuda=False, mps=False, bf16=False):
+    import importlib
+
+    float64 = object()
+    float32 = object()
+    float16 = object()
+    bfloat16 = object()
+
+    fake_torch = MagicMock()
+    fake_torch.cuda.is_available.return_value = cuda
+    fake_torch.cuda.is_bf16_supported.return_value = bf16
+    fake_torch.backends.mps.is_built.return_value = mps
+    fake_torch.backends.mps.is_available.return_value = mps
+    fake_torch.float64 = float64
+    fake_torch.float32 = float32
+    fake_torch.float16 = float16
+    fake_torch.bfloat16 = bfloat16
+    fake_torch.nn = types.SimpleNamespace(Module=_NnModule)
+
+    child = _Float64Module(float64, float32, float16)
+    pipeline = _MpsRejectsFloat64Pipeline(child, float64)
+    fake_pipeline_class = MagicMock()
+    fake_pipeline_class.from_pretrained = MagicMock(return_value=pipeline)
+    fake_diffusers = MagicMock()
+    fake_diffusers.CogVideoXPipeline = fake_pipeline_class
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    from tools.video import _shared
+    importlib.reload(_shared)
+    return _shared, pipeline, child, float32, float16, float64
+
+
+def test_load_diffusers_pipeline_casts_float64_before_mps_move(monkeypatch):
+    _shared, pipeline, child, float32, float16, _float64 = _load_float64_pipeline(
+        monkeypatch, mps=True
+    )
+
+    result = _shared.load_diffusers_pipeline(
+        "CogVideoXPipeline", "THUDM/CogVideoX-2b", enable_offload=False
+    )
+
+    assert result is pipeline
+    assert pipeline.placed_on == "mps"
+    assert child._parameters["weight"].dtype == float32
+    assert child._parameters["norm"].dtype == float16
+    assert child._buffers["pos_embedding"].dtype == float32
+    assert child._buffers["scale"].dtype == float32
+    assert child._buffers["freqs"].dtype == float32
+    assert "pos_embedding" not in child._non_persistent_buffers_set
+    assert "freqs" in child._non_persistent_buffers_set
+    pipeline.enable_model_cpu_offload.assert_not_called()
+
+
+def test_load_diffusers_pipeline_casts_float64_when_mps_offload_falls_back(monkeypatch):
+    _shared, pipeline, child, float32, _float16, _float64 = _load_float64_pipeline(
+        monkeypatch, mps=True
+    )
+
+    _shared.load_diffusers_pipeline(
+        "CogVideoXPipeline", "THUDM/CogVideoX-2b", enable_offload=True
+    )
+
+    assert pipeline.placed_on == "mps"
+    assert child._parameters["weight"].dtype == float32
+    assert child._buffers["pos_embedding"].dtype == float32
+    assert child._buffers["freqs"].dtype == float32
+    assert "freqs" in child._non_persistent_buffers_set
+    pipeline.enable_model_cpu_offload.assert_not_called()
+
+
+def test_load_diffusers_pipeline_keeps_float64_on_cuda_and_cpu(monkeypatch):
+    for kwargs, device, offload in (
+        ({"cuda": True, "bf16": True}, "cuda", False),
+        ({"cuda": True, "bf16": True}, "cuda", True),
+        ({}, "cpu", False),
+    ):
+        _shared, pipeline, child, _float32, float16, float64 = _load_float64_pipeline(
+            monkeypatch, **kwargs
+        )
+        _shared.load_diffusers_pipeline(
+            "CogVideoXPipeline", "THUDM/CogVideoX-2b", enable_offload=offload
+        )
+        assert child._parameters["weight"].dtype == float64
+        assert child._parameters["norm"].dtype == float16
+        assert child._buffers["pos_embedding"].dtype == float64
+        assert child._buffers["freqs"].dtype == float64
+        assert child._non_persistent_buffers_set == {"freqs"}
+        if offload and device == "cuda":
+            pipeline.enable_model_cpu_offload.assert_called_once_with()
+            assert pipeline.placed_on is None
+        else:
+            assert pipeline.placed_on == device
+            pipeline.enable_model_cpu_offload.assert_not_called()
 
 
 # ------------------------------------------------------------------

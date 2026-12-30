@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -35,10 +36,12 @@ from tools.base_tool import (
 # (see issue #219). The static scan below is defense-in-depth: it blocks the
 # constructs an attack needs — reading secrets/SSH material, opening network
 # connections, spawning subprocesses — while leaving genuine math/animation
-# scenes untouched. It is NOT a security sandbox: a determined attacker can
-# evade a static denylist, so it is paired with an explicit `allow_unsafe_code`
-# opt-out and a tool contract that names the boundary. A passing scan is not
-# proof that code is safe to run.
+# scenes untouched. Imports are an allowlist and module internals are out of
+# reach (see _ALLOWED_IMPORT_ROOTS below). It is still NOT a security sandbox:
+# Manim itself can read local files (images, SVGs, source listings) into the
+# rendered video, so it is paired with an explicit `allow_unsafe_code` opt-out
+# and a tool contract that names the boundary. A passing scan is not proof that
+# code is safe to run.
 _BLOCKED_IMPORTS = frozenset({
     "os", "sys", "subprocess", "socket", "shutil", "requests", "urllib",
     "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle", "marshal",
@@ -69,6 +72,46 @@ def _is_blocked_dunder(attr: str) -> bool:
         and attr.endswith("__")
         and attr not in _ALLOWED_DUNDER_ATTRS
     )
+
+
+# Imports are an ALLOWLIST, not a denylist. A denylist of module names can be
+# walked around through re-exports: `random._os`, `typing.sys`,
+# `numpy.ctypeslib.ctypes`, `operator.attrgetter('_os')(random)`,
+# `inspect.getmembers(random)`, or `posix` (the module that implements `os`).
+# Scenes only need Manim, numpy and a handful of pure-computation stdlib
+# modules; anything else needs allow_unsafe_code. The check is purely static:
+# nothing named by scene_code is ever imported or resolved by the scan.
+_ALLOWED_IMPORT_ROOTS = frozenset({
+    "manim", "numpy", "scipy", "__future__",
+    "math", "cmath", "random", "itertools", "functools", "collections",
+    "typing", "enum", "colorsys", "fractions", "decimal",
+    "statistics", "string", "re", "copy", "textwrap", "bisect", "heapq",
+    "numbers", "warnings",
+})
+# Attribute names that reach a module, file I/O or native code through an
+# allowed module, wherever they appear (`np.ctypeslib`, `typing.sys`,
+# `np.load('~/.ssh/id_rsa')`, `scipy.io`). Also checked on dotted import paths.
+_BLOCKED_ATTRS = _BLOCKED_IMPORTS | frozenset({
+    "posix", "nt", "io", "_io", "ctypeslib", "load", "loadtxt", "genfromtxt",
+    "fromfile", "tofile", "memmap", "save", "savez", "savez_compressed",
+    "savetxt", "DataSource", "datasets", "misc", "testing", "f2py",
+    "distutils", "get_type_hints", "ForwardRef", "evaluate_forward_ref",
+    "Formatter",
+})
+# Bare names that refer to a module (e.g. one exported by `from manim import *`)
+# are rejected as well, so star imports cannot smuggle a module in.
+_BLOCKED_MODULE_NAMES = _BLOCKED_IMPORTS | frozenset({"posix", "nt", "io", "inspect", "operator", "gc", "code", "codeop"})
+# Private (`_x`) attribute access is allowed only directly on `self`/`cls`, so a
+# scene can call its own helpers but cannot reach module internals such as
+# `random._os` through any alias, call result or container.
+_PRIVATE_ATTR_BASES = frozenset({"self", "cls"})
+
+
+_FORMAT_TRAVERSAL = re.compile(r"\{[^{}!:]*[.\[]")
+
+
+def _is_dunder_allowed(attr: str) -> bool:
+    return attr in _ALLOWED_DUNDER_ATTRS
 
 
 # Quality presets mapping to Manim CLI flags
@@ -123,7 +166,12 @@ class MathAnimate(BaseTool):
                     "SECURITY: this code is EXECUTED on the host by Manim. It is "
                     "scanned for dangerous constructs (system/network/subprocess "
                     "access) and rejected by default; treat scene_code as trusted "
-                    "input only."
+                    "input only. Allowed imports: manim, numpy, scipy and pure "
+                    "stdlib helpers (math, cmath, random, itertools, functools, "
+                    "collections, typing, enum, colorsys, fractions, decimal, "
+                    "statistics, string, re, copy, textwrap, bisect, heapq, "
+                    "numbers, warnings). Private attributes are allowed only on "
+                    "self/cls."
                 ),
             },
             "allow_unsafe_code": {
@@ -236,25 +284,51 @@ class MathAnimate(BaseTool):
         except SyntaxError:
             return []
 
+        def bad_path(dotted: str) -> bool:
+            parts = dotted.split(".")
+            return parts[0] not in _ALLOWED_IMPORT_ROOTS or any(p in _BLOCKED_ATTRS for p in parts[1:])
+
         violations: list[str] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    root = alias.name.split(".")[0]
-                    if root in _BLOCKED_IMPORTS:
+                    if bad_path(alias.name):
                         violations.append(f"import '{alias.name}'")
             elif isinstance(node, ast.ImportFrom):
-                root = (node.module or "").split(".")[0]
-                if root in _BLOCKED_IMPORTS:
-                    violations.append(f"from '{node.module}' import ...")
+                mod = node.module or ""
+                if node.level or bad_path(mod):
+                    violations.append(f"from '{'.' * node.level}{mod}' import ...")
+                for alias in node.names:
+                    if alias.name in _BLOCKED_ATTRS or alias.name in _BLOCKED_MODULE_NAMES or (
+                        alias.name.startswith("_") and alias.name != "*"
+                    ):
+                        violations.append(f"from '{mod}' import '{alias.name}'")
             elif isinstance(node, ast.Name):
                 # Blocks direct calls (eval(...)) and indirection alike:
                 # `__builtins__['open']`, `f = open`, `getattr(o, '__class__')`.
                 if node.id in _BLOCKED_NAMES:
                     violations.append(f"use of '{node.id}'")
-            elif isinstance(node, ast.Attribute):
+                elif node.id in _BLOCKED_MODULE_NAMES:
+                    violations.append(f"use of module name '{node.id}'")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                    and node.func.attr in ("format", "format_map"):
+                # str.format walks attributes/items named inside the template
+                # (`"{0._os.environ}".format(random)`), invisible to the AST
+                # walk. Allow only literal templates without such fields.
+                base = node.func.value
+                if not (isinstance(base, ast.Constant) and isinstance(base.value, str)):
+                    violations.append("str.format with a non-literal template")
+                elif _FORMAT_TRAVERSAL.search(base.value):
+                    violations.append("str.format template with attribute/index access")
+            if isinstance(node, ast.Attribute):
                 if _is_blocked_dunder(node.attr):
                     violations.append(f"dunder attribute access '.{node.attr}'")
+                elif node.attr in _BLOCKED_ATTRS:
+                    violations.append(f"attribute access '.{node.attr}'")
+                elif node.attr.startswith("_") and not (
+                    isinstance(node.value, ast.Name) and node.value.id in _PRIVATE_ATTR_BASES
+                ) and not _is_dunder_allowed(node.attr):
+                    violations.append(f"private attribute access '.{node.attr}'")
 
         seen: set[str] = set()
         deduped: list[str] = []

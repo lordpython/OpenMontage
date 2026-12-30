@@ -58,6 +58,18 @@ def test_cinematic_cut_adapter_preserves_playback_speed() -> None:
     assert scenes[0]["playbackRate"] == 2
 
 
+def test_cinematic_cut_adapter_passes_grade_overrides() -> None:
+    scenes = VideoCompose._cuts_to_cinematic_scenes([
+        {"id": "dark", "source": "clip.mp4", "in_seconds": 0, "out_seconds": 4,
+         "tone": "none", "filter": "contrast(1.02)"},
+        {"id": "plain", "source": "clip.mp4", "in_seconds": 0, "out_seconds": 4},
+    ])
+
+    assert scenes[0]["tone"] == "none"
+    assert scenes[0]["filter"] == "contrast(1.02)"
+    assert "tone" not in scenes[1] and "filter" not in scenes[1]
+
+
 @pytest.mark.parametrize("uri_style", ["standard", "legacy_windows"])
 def test_remotion_media_staging_decodes_file_uris(tmp_path, uri_style) -> None:
     source = tmp_path / "clip with space.mp4"
@@ -175,3 +187,41 @@ def test_remotion_render_preserves_direct_cinematic_scenes(monkeypatch, tmp_path
 
     assert result.success, result.error
     assert captured["props"]["scenes"] == [scene]
+
+
+@pytest.mark.parametrize("renderer_family", ["cinematic-trailer", "documentary-montage"])
+def test_remotion_render_rejects_cinematic_overlays_before_rendering(
+    monkeypatch, tmp_path, renderer_family
+) -> None:
+    monkeypatch.setattr("tools.video.video_compose.shutil.which", lambda _name: None)
+    result = VideoCompose()._remotion_render(
+        {
+            "edit_decisions": {
+                "renderer_family": renderer_family,
+                "scenes": [
+                    {
+                        "id": "scene-1",
+                        "kind": "video",
+                        "src": "clip.mp4",
+                        "startSeconds": 0,
+                        "durationSeconds": 1,
+                    }
+                ],
+                "overlays": [
+                    {
+                        "type": "section_title",
+                        "text": "Chapter 1",
+                        "startSeconds": 0,
+                        "durationSeconds": 1,
+                    }
+                ],
+            },
+            "output_path": str(tmp_path / "render.mp4"),
+        }
+    )
+
+    assert not result.success
+    assert result.error == (
+        "CinematicRenderer does not support non-empty overlays; remove overlays "
+        "or use a composition that supports them."
+    )

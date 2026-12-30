@@ -327,6 +327,30 @@ def estimate_local_runtime(speed: str) -> float:
     return {"fast": 120.0, "medium": 240.0, "slow": 600.0}.get(speed, 240.0)
 
 
+def _place_diffusers_pipeline(pipeline, device: str, torch_mod):
+    """MPS rejects float64, so cast those tensors to float32 first."""
+    if device == "mps":
+        float64 = torch_mod.float64
+        float32 = torch_mod.float32
+        for component in pipeline.components.values():
+            if not isinstance(component, torch_mod.nn.Module):
+                continue
+            for module in component.modules():
+                for _name, param in list(module.named_parameters(recurse=False)):
+                    if param.dtype == float64:
+                        param.data = param.data.to(dtype=float32)
+                for name, buf in list(module.named_buffers(recurse=False)):
+                    if buf.dtype != float64:
+                        continue
+                    nonpersistent = module._non_persistent_buffers_set
+                    module.register_buffer(
+                        name,
+                        buf.to(dtype=float32),
+                        persistent=name not in nonpersistent,
+                    )
+    return pipeline.to(device)
+
+
 def load_diffusers_pipeline(pipeline_class: str, model_id: str, enable_offload: bool):
     import diffusers
     import torch
@@ -357,9 +381,9 @@ def load_diffusers_pipeline(pipeline_class: str, model_id: str, enable_offload: 
             pipeline.enable_model_cpu_offload()
         else:
             # enable_model_cpu_offload() is CUDA-only; fall back to direct device placement
-            pipeline = pipeline.to(device)
+            pipeline = _place_diffusers_pipeline(pipeline, device, torch)
     else:
-        pipeline = pipeline.to(device)
+        pipeline = _place_diffusers_pipeline(pipeline, device, torch)
 
     if hasattr(pipeline, "enable_attention_slicing"):
         pipeline.enable_attention_slicing()
@@ -789,7 +813,24 @@ def probe_output(path: Path) -> dict[str, Any]:
                     info["video_width"] = int(stream.get("width", 0))
                     info["video_height"] = int(stream.get("height", 0))
                     info["video_codec"] = stream.get("codec_name", "")
+                    fps = _parse_frame_rate(
+                        stream.get("avg_frame_rate")
+                    ) or _parse_frame_rate(stream.get("r_frame_rate"))
+                    if fps:
+                        info["video_fps"] = fps
+                    if str(stream.get("nb_frames", "")).isdigit():
+                        info["video_num_frames"] = int(stream["nb_frames"])
                     break
     except Exception:
         pass
     return info
+
+
+def _parse_frame_rate(value: Any) -> float | None:
+    """Parse an ffprobe rate such as ``24/1`` or ``24000/1001``."""
+    try:
+        num, _, den = str(value).partition("/")
+        rate = float(num) / float(den or 1)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return round(rate, 3) if rate > 0 else None
